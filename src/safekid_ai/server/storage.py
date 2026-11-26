@@ -51,9 +51,9 @@ class ServerStorage:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
 
-    def _initialize_default_roi_if_missing(self) -> None:
+    def _initialize_default_roi_if_missing(self, force: bool = False) -> None:
         """Seeds sensible default hazard zones for residential community CCTV feeds."""
-        if not self.roi_path.exists():
+        if force or not self.roi_path.exists():
             # Create a default configuration tailored for gated residential communities
             # (e.g. Swimming Pool Boundary and Vehicular Gateway)
             pool_poly = Polygon([
@@ -124,6 +124,11 @@ class ServerStorage:
 
         with open(self.roi_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+
+        if not data.get("zones"):
+            self._initialize_default_roi_if_missing(force=True)
+            with open(self.roi_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
 
         zones: List[SafetyZone] = []
         for zdata in data.get("zones", []):

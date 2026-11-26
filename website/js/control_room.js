@@ -13,6 +13,93 @@
  * - Filterable historical incident log with CSV/JSON export
  */
 
+/**
+ * Web Audio API Software Buzzer & Alarm Synthesizer
+ */
+class WebAudioBuzzer {
+  constructor() {
+    this.ctx = null;
+    this.isPlaying = false;
+    this.isEnabled = true;
+    this.intervalId = null;
+    this._initAudioUnlock();
+  }
+
+  _initAudioUnlock() {
+    const unlock = () => {
+      this.ensureContext();
+      ['click', 'keydown', 'touchstart'].forEach(e => document.removeEventListener(e, unlock));
+    };
+    ['click', 'keydown', 'touchstart'].forEach(e => document.addEventListener(e, unlock, { once: true }));
+  }
+
+  ensureContext() {
+    try {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) this.ctx = new AudioCtx();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    } catch (e) {
+      console.warn('[WebAudioBuzzer] Context initialization error:', e);
+    }
+  }
+
+  playTone(freq = 880, duration = 0.2, type = 'sawtooth') {
+    if (!this.isEnabled) return;
+    try {
+      this.ensureContext();
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+      gain.gain.setValueAtTime(0.35, this.ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start();
+      osc.stop(this.ctx.currentTime + duration);
+    } catch (e) {
+      console.warn('[WebAudioBuzzer] Tone playback error:', e);
+    }
+  }
+
+  startAlarm() {
+    if (!this.isEnabled || this.isPlaying) return;
+    this.isPlaying = true;
+    this.ensureContext();
+
+    // Two-tone alternating emergency siren: 880 Hz -> 659 Hz
+    let isHigh = true;
+    const beep = () => {
+      if (!this.isPlaying) return;
+      this.playTone(isHigh ? 880 : 659, 0.20, 'sawtooth');
+      isHigh = !isHigh;
+    };
+    beep();
+    this.intervalId = setInterval(beep, 260);
+  }
+
+  stopAlarm() {
+    this.isPlaying = false;
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+  }
+
+  toggleEnabled() {
+    this.isEnabled = !this.isEnabled;
+    if (!this.isEnabled) {
+      this.stopAlarm();
+    }
+    return this.isEnabled;
+  }
+}
+
 class SafeKidControlRoom {
   constructor() {
     this.jobs = [];
@@ -25,7 +112,15 @@ class SafeKidControlRoom {
     this.roiFrameImage = new Image();
     this.currentPolygonPoints = [];
     this.pollingTimer = null;
-    this.pollIntervalMs = 2000;
+    this.pollIntervalMs = 1500;
+
+    // Live safety additions
+    this.buzzer = new WebAudioBuzzer();
+    this.alertedIncidentIds = new Set();
+    this.playbackTriggeredIncidentIds = new Set();
+    this.simulatedIncidents = [];
+    this.lastPlaybackTime = 0;
+    this.activeModalIncident = null;
   }
 
   init() {
@@ -34,6 +129,8 @@ class SafeKidControlRoom {
     this.setupEventListeners();
     this.setupDropzone();
     this.setupROICanvas();
+    this.setupLiveSafetyHUD();
+    this.setupVideoPlaybackTriggers();
 
     // Initial data load
     this.refreshDashboard();
@@ -771,6 +868,7 @@ class SafeKidControlRoom {
         this.incidents = data.data || [];
         this.renderIncidentCards();
         this.renderIncidentHistoryTable();
+        this.processIncomingIncidentAlerts();
       }
     } catch (err) {
       console.warn('Could not load incidents:', err);
@@ -1237,15 +1335,714 @@ class SafeKidControlRoom {
     } catch (err) {}
   }
 
+  // =========================================================================
+  // LIVE CHILD SAFETY HUD, POP-UP NOTIFICATIONS, LIVE ALERTS & BUZZER
+  // =========================================================================
+
+  setupLiveSafetyHUD() {
+    // 1. Inject Styles
+    if (!document.getElementById('safekid-live-safety-styles')) {
+      const styleEl = document.createElement('style');
+      styleEl.id = 'safekid-live-safety-styles';
+      styleEl.textContent = `
+        /* Live Safety Monitor Dialog Box */
+        .safekid-live-hud {
+          position: fixed;
+          top: 4.8rem;
+          right: 1.5rem;
+          z-index: 999;
+          background: rgba(15, 23, 42, 0.95);
+          backdrop-filter: blur(14px);
+          border: 1px solid rgba(148, 163, 184, 0.22);
+          border-radius: 12px;
+          box-shadow: 0 12px 35px rgba(0, 0, 0, 0.65);
+          width: 330px;
+          color: #fff;
+          font-family: var(--font-sans, system-ui, sans-serif);
+          transition: border-color 0.3s ease, box-shadow 0.3s ease, transform 0.2s ease;
+        }
+        .safekid-live-hud.danger-active {
+          border-color: #f43f5e;
+          box-shadow: 0 0 30px rgba(244, 63, 94, 0.55);
+          animation: sk-hud-pulse 1.6s infinite ease-in-out;
+        }
+        @keyframes sk-hud-pulse {
+          0%, 100% { box-shadow: 0 0 15px rgba(244, 63, 94, 0.4); border-color: rgba(244, 63, 94, 0.7); }
+          50% { box-shadow: 0 0 32px rgba(244, 63, 94, 0.9); border-color: #f43f5e; }
+        }
+        .safekid-live-hud.is-minimized .safekid-hud-body {
+          display: none;
+        }
+        .safekid-hud-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          padding: 0.6rem 0.85rem;
+          border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+          font-size: 0.78rem;
+          font-weight: 700;
+          letter-spacing: 0.04em;
+          color: #94a3b8;
+        }
+        .safekid-hud-title-wrap {
+          display: flex;
+          align-items: center;
+          gap: 0.5rem;
+        }
+        .safekid-hud-indicator {
+          width: 9px;
+          height: 9px;
+          border-radius: 50%;
+          background: #10b981;
+          box-shadow: 0 0 8px #10b981;
+          transition: background 0.2s, box-shadow 0.2s;
+        }
+        .safekid-live-hud.danger-active .safekid-hud-indicator {
+          background: #f43f5e;
+          box-shadow: 0 0 12px #f43f5e;
+          animation: sk-blink-dot 0.75s infinite alternate;
+        }
+        @keyframes sk-blink-dot {
+          from { opacity: 1; transform: scale(1.1); }
+          to { opacity: 0.25; transform: scale(0.9); }
+        }
+        .safekid-hud-controls {
+          display: flex;
+          gap: 0.3rem;
+        }
+        .safekid-hud-btn {
+          background: rgba(30, 41, 59, 0.85);
+          border: 1px solid rgba(148, 163, 184, 0.25);
+          color: #cbd5e1;
+          font-size: 0.72rem;
+          font-weight: 600;
+          padding: 0.22rem 0.5rem;
+          border-radius: 5px;
+          cursor: pointer;
+          transition: all 0.15s ease;
+        }
+        .safekid-hud-btn:hover {
+          background: rgba(51, 65, 85, 0.95);
+          color: #fff;
+          border-color: rgba(148, 163, 184, 0.4);
+        }
+        .safekid-hud-btn.is-alarming {
+          background: #e11d48;
+          border-color: #f43f5e;
+          color: #fff;
+          animation: sk-blink-dot 0.6s infinite alternate;
+        }
+        .safekid-hud-body {
+          padding: 0.85rem;
+        }
+        .safekid-hud-count-card {
+          display: flex;
+          align-items: center;
+          gap: 0.85rem;
+          padding: 0.75rem 0.9rem;
+          border-radius: 9px;
+          background: rgba(30, 41, 59, 0.5);
+          border: 1px solid rgba(148, 163, 184, 0.15);
+          transition: all 0.25s ease;
+        }
+        .safekid-hud-count-card.is-danger {
+          background: rgba(225, 29, 72, 0.2);
+          border-color: rgba(244, 63, 94, 0.65);
+        }
+        .safekid-hud-number {
+          font-size: 2.1rem;
+          font-weight: 800;
+          line-height: 1;
+          color: #10b981;
+          font-family: var(--font-mono, monospace);
+        }
+        .safekid-hud-count-card.is-danger .safekid-hud-number {
+          color: #f43f5e;
+        }
+        .safekid-hud-label {
+          font-size: 0.88rem;
+          font-weight: 700;
+          color: #f8fafc;
+        }
+        .safekid-hud-subtext {
+          font-size: 0.74rem;
+          color: #94a3b8;
+          margin-top: 0.15rem;
+        }
+        .safekid-hud-count-card.is-danger .safekid-hud-subtext {
+          color: #fca5a5;
+        }
+        .safekid-hud-zones-list {
+          margin-top: 0.65rem;
+          display: flex;
+          flex-direction: column;
+          gap: 0.35rem;
+          max-height: 130px;
+          overflow-y: auto;
+        }
+        .safekid-hud-zone-item {
+          font-size: 0.76rem;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          background: rgba(15, 23, 42, 0.8);
+          padding: 0.35rem 0.55rem;
+          border-radius: 6px;
+          border-left: 3px solid #f43f5e;
+          color: #e2e8f0;
+        }
+        .safekid-hud-zone-item button {
+          background: rgba(225, 29, 72, 0.25);
+          border: 1px solid #f43f5e;
+          color: #fff;
+          font-size: 0.7rem;
+          padding: 0.15rem 0.4rem;
+          border-radius: 4px;
+          cursor: pointer;
+        }
+
+        /* Pop-up Notification Modal */
+        .safekid-popup-backdrop {
+          position: fixed;
+          top: 0;
+          left: 0;
+          width: 100vw;
+          height: 100vh;
+          background: rgba(0, 0, 0, 0.85);
+          backdrop-filter: blur(8px);
+          z-index: 10000;
+          display: none;
+          align-items: center;
+          justify-content: center;
+          padding: 1.5rem;
+        }
+        .safekid-popup-card {
+          background: #0f172a;
+          border: 2px solid #f43f5e;
+          border-radius: 14px;
+          max-width: 520px;
+          width: 100%;
+          box-shadow: 0 0 50px rgba(244, 63, 94, 0.6);
+          overflow: hidden;
+          color: #fff;
+          animation: sk-pop-in 0.22s ease-out;
+        }
+        @keyframes sk-pop-in {
+          from { opacity: 0; transform: scale(0.92); }
+          to { opacity: 1; transform: scale(1); }
+        }
+        .safekid-popup-banner {
+          background: linear-gradient(90deg, #be123c 0%, #e11d48 100%);
+          padding: 0.9rem 1.25rem;
+          display: flex;
+          align-items: center;
+          gap: 0.75rem;
+        }
+        .safekid-popup-banner-icon {
+          font-size: 1.8rem;
+          animation: sk-pulse-icon 0.9s infinite alternate;
+        }
+        @keyframes sk-pulse-icon {
+          from { transform: scale(1); }
+          to { transform: scale(1.18); }
+        }
+        .safekid-popup-banner h3 {
+          margin: 0;
+          font-size: 1.15rem;
+          font-weight: 800;
+          letter-spacing: 0.02em;
+          color: #fff;
+        }
+        .safekid-popup-banner p {
+          margin: 0.15rem 0 0 0;
+          font-size: 0.78rem;
+          color: rgba(255, 255, 255, 0.88);
+        }
+        .safekid-popup-content {
+          padding: 1.25rem;
+        }
+        .safekid-popup-meta {
+          background: #1e293b;
+          border-radius: 8px;
+          padding: 0.85rem;
+          margin-bottom: 1rem;
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 0.6rem;
+          font-size: 0.82rem;
+        }
+        .safekid-popup-meta-item strong {
+          display: block;
+          font-size: 0.72rem;
+          text-transform: uppercase;
+          color: #94a3b8;
+          margin-bottom: 0.15rem;
+        }
+        .safekid-popup-meta-item span {
+          font-weight: 600;
+          color: #f1f5f9;
+        }
+        .safekid-popup-warning-note {
+          background: rgba(245, 158, 11, 0.15);
+          border: 1px solid rgba(245, 158, 11, 0.4);
+          padding: 0.65rem 0.85rem;
+          border-radius: 7px;
+          font-size: 0.78rem;
+          color: #fde68a;
+          margin-bottom: 1rem;
+        }
+        .safekid-popup-actions {
+          display: flex;
+          gap: 0.75rem;
+        }
+        .safekid-popup-btn-ack {
+          flex: 2;
+          background: #e11d48;
+          color: #fff;
+          border: none;
+          border-radius: 8px;
+          padding: 0.7rem 1rem;
+          font-size: 0.88rem;
+          font-weight: 700;
+          cursor: pointer;
+          box-shadow: 0 4px 15px rgba(225, 29, 72, 0.4);
+          transition: background 0.15s ease;
+        }
+        .safekid-popup-btn-ack:hover {
+          background: #be123c;
+        }
+        .safekid-popup-btn-dismiss {
+          flex: 1;
+          background: #334155;
+          color: #cbd5e1;
+          border: none;
+          border-radius: 8px;
+          padding: 0.7rem 1rem;
+          font-size: 0.88rem;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .safekid-popup-btn-dismiss:hover {
+          background: #475569;
+          color: #fff;
+        }
+
+        /* Live Alerts Container */
+        .safekid-live-alerts-box {
+          position: fixed;
+          bottom: 1.5rem;
+          right: 1.5rem;
+          z-index: 9998;
+          display: flex;
+          flex-direction: column-reverse;
+          gap: 0.5rem;
+          max-width: 370px;
+          width: 100%;
+          pointer-events: none;
+        }
+        .safekid-alert-toast {
+          pointer-events: auto;
+          background: rgba(15, 23, 42, 0.96);
+          backdrop-filter: blur(10px);
+          border: 1px solid #f43f5e;
+          border-left: 5px solid #f43f5e;
+          border-radius: 8px;
+          padding: 0.75rem 0.9rem;
+          color: #fff;
+          box-shadow: 0 8px 25px rgba(0, 0, 0, 0.55);
+          display: flex;
+          align-items: center;
+          gap: 0.75rem;
+          animation: sk-slide-in-toast 0.25s ease-out;
+        }
+        @keyframes sk-slide-in-toast {
+          from { transform: translateX(100%); opacity: 0; }
+          to { transform: translateX(0); opacity: 1; }
+        }
+        .safekid-alert-toast-icon {
+          font-size: 1.4rem;
+        }
+        .safekid-alert-toast-body {
+          flex: 1;
+        }
+        .safekid-alert-toast-title {
+          font-size: 0.84rem;
+          font-weight: 700;
+          color: #f43f5e;
+        }
+        .safekid-alert-toast-desc {
+          font-size: 0.76rem;
+          color: #cbd5e1;
+          margin-top: 0.15rem;
+        }
+        .safekid-alert-toast-close {
+          background: transparent;
+          border: none;
+          color: #94a3b8;
+          font-size: 1.15rem;
+          cursor: pointer;
+          padding: 0 0.25rem;
+        }
+        .safekid-alert-toast-close:hover {
+          color: #fff;
+        }
+
+        @media (max-width: 768px) {
+          .safekid-live-hud {
+            top: auto;
+            bottom: 5.5rem;
+            right: 1rem;
+            width: calc(100vw - 2rem);
+          }
+          .safekid-live-alerts-box {
+            right: 1rem;
+            left: 1rem;
+            max-width: none;
+            width: auto;
+          }
+        }
+      `;
+      document.head.appendChild(styleEl);
+    }
+
+    // 2. Inject Live Dialog Box (Item 2)
+    if (!document.getElementById('safekid-live-hud')) {
+      const hudEl = document.createElement('div');
+      hudEl.id = 'safekid-live-hud';
+      hudEl.className = 'safekid-live-hud';
+      hudEl.innerHTML = `
+        <div class="safekid-hud-header">
+          <div class="safekid-hud-title-wrap">
+            <span class="safekid-hud-indicator"></span>
+            <span>LIVE SAFETY MONITOR</span>
+          </div>
+          <div class="safekid-hud-controls">
+            <button id="safekid-hud-btn-buzzer" class="safekid-hud-btn" title="Toggle Audio Buzzer">🔊 Buzzer: ON</button>
+            <button id="safekid-hud-btn-test" class="safekid-hud-btn" title="Simulate a Child Danger Alert">🔔 Test Alert</button>
+            <button id="safekid-hud-btn-min" class="safekid-hud-btn" title="Minimize/Expand">—</button>
+          </div>
+        </div>
+        <div class="safekid-hud-body">
+          <div id="safekid-hud-count-card" class="safekid-hud-count-card">
+            <span id="safekid-hud-count-num" class="safekid-hud-number">0</span>
+            <div>
+              <div class="safekid-hud-label">Kids in Danger (Live)</div>
+              <div id="safekid-hud-count-sub" class="safekid-hud-subtext">All hazard zones clear 🛡️</div>
+            </div>
+          </div>
+          <div id="safekid-hud-zones-list" class="safekid-hud-zones-list"></div>
+        </div>
+      `;
+      document.body.appendChild(hudEl);
+
+      // Bind HUD buttons
+      document.getElementById('safekid-hud-btn-buzzer')?.addEventListener('click', () => this.toggleBuzzer());
+      document.getElementById('safekid-hud-btn-test')?.addEventListener('click', () => this.simulateChildInDangerTest());
+      document.getElementById('safekid-hud-btn-min')?.addEventListener('click', () => {
+        const hud = document.getElementById('safekid-live-hud');
+        if (hud) hud.classList.toggle('is-minimized');
+      });
+    }
+
+    // 3. Inject Pop-up Notification Modal (Item 1)
+    if (!document.getElementById('safekid-danger-modal')) {
+      const modalEl = document.createElement('div');
+      modalEl.id = 'safekid-danger-modal';
+      modalEl.className = 'safekid-popup-backdrop';
+      modalEl.innerHTML = `
+        <div class="safekid-popup-card">
+          <div class="safekid-popup-banner">
+            <span class="safekid-popup-banner-icon">🚨</span>
+            <div>
+              <h3>CHILD SAFETY EMERGENCY: CHILD IN DANGER!</h3>
+              <p>Confirmed child presence inside configured hazardous geofence</p>
+            </div>
+          </div>
+          <div class="safekid-popup-content">
+            <div class="safekid-popup-meta">
+              <div class="safekid-popup-meta-item">
+                <strong>Hazard Zone:</strong>
+                <span id="safekid-pop-zone" style="color:#f43f5e;">Swimming Pool Basin & Deck</span>
+              </div>
+              <div class="safekid-popup-meta-item">
+                <strong>Classification:</strong>
+                <span id="safekid-pop-class">CHILD (Track #5)</span>
+              </div>
+              <div class="safekid-popup-meta-item">
+                <strong>Severity Level:</strong>
+                <span id="safekid-pop-sev" style="color:#f43f5e;">CRITICAL HAZARD</span>
+              </div>
+              <div class="safekid-popup-meta-item">
+                <strong>Detection Time:</strong>
+                <span id="safekid-pop-time">Just now</span>
+              </div>
+            </div>
+            <div class="safekid-popup-warning-note">
+              ⚠️ <strong>Action Required:</strong> Audible software buzzer is sounding. Deploy security operator or contact on-site supervisor immediately.
+            </div>
+            <div class="safekid-popup-actions">
+              <button id="safekid-pop-btn-ack" class="safekid-popup-btn-ack">
+                ✓ Acknowledge Alert & Silence Buzzer
+              </button>
+              <button id="safekid-pop-btn-dismiss" class="safekid-popup-btn-dismiss">
+                Keep Monitoring
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modalEl);
+
+      document.getElementById('safekid-pop-btn-ack')?.addEventListener('click', () => this.acknowledgeAndSilence());
+      document.getElementById('safekid-pop-btn-dismiss')?.addEventListener('click', () => this.dismissDangerPopup());
+    }
+
+    // 4. Inject Live Alerts Box (Item 3)
+    if (!document.getElementById('safekid-live-alerts-box')) {
+      const alertsEl = document.createElement('div');
+      alertsEl.id = 'safekid-live-alerts-box';
+      alertsEl.className = 'safekid-live-alerts-box';
+      document.body.appendChild(alertsEl);
+    }
+
+    // Request browser notification permission passively
+    if ('Notification' in window && Notification.permission === 'default') {
+      try { Notification.requestPermission(); } catch (e) {}
+    }
+  }
+
+  setupVideoPlaybackTriggers() {
+    if (!this.mainVideoPlayer) return;
+
+    this.mainVideoPlayer.addEventListener('timeupdate', () => {
+      this.checkPlaybackTriggers();
+    });
+
+    this.mainVideoPlayer.addEventListener('seeked', () => {
+      // Clear triggered playback cache when scrubbing/seeking
+      this.playbackTriggeredIncidentIds.clear();
+    });
+  }
+
+  checkPlaybackTriggers() {
+    if (!this.mainVideoPlayer || !this.activeJobId) return;
+    const currentMs = this.mainVideoPlayer.currentTime * 1000.0;
+
+    // Detect loops / rewinds
+    if (currentMs < this.lastPlaybackTime - 1000) {
+      this.playbackTriggeredIncidentIds.clear();
+    }
+    this.lastPlaybackTime = currentMs;
+
+    const jobIncidents = this.incidents.filter(i => i.job_id === this.activeJobId);
+    for (const inc of jobIncidents) {
+      const incMs = inc.created_at_ms || 0;
+      // Trigger if playback enters within 600ms of incident occurrence
+      if (Math.abs(currentMs - incMs) < 650 && !this.playbackTriggeredIncidentIds.has(inc.incident_id)) {
+        this.playbackTriggeredIncidentIds.add(inc.incident_id);
+        this.triggerChildInDangerAlert(inc, true);
+        break;
+      }
+    }
+  }
+
+  processIncomingIncidentAlerts() {
+    // 1. Identify active child incidents
+    const openChildIncidents = this.incidents.filter(i =>
+      ['ACTIVE', 'ACKNOWLEDGED'].includes(i.state) &&
+      (String(i.classification).toUpperCase() === 'CHILD' || ['CRITICAL', 'HIGH'].includes(String(i.severity).toUpperCase()))
+    );
+
+    // 2. Fire alert for any newly observed active incident
+    for (const inc of openChildIncidents) {
+      if (!this.alertedIncidentIds.has(inc.incident_id)) {
+        this.alertedIncidentIds.add(inc.incident_id);
+        this.triggerChildInDangerAlert(inc, false);
+      }
+    }
+
+    // 3. Update the Live Dialog Box
+    this.updateLiveSafetyHUD();
+  }
+
+  updateLiveSafetyHUD() {
+    const cardEl = document.getElementById('safekid-hud-count-card');
+    const numEl = document.getElementById('safekid-hud-count-num');
+    const subEl = document.getElementById('safekid-hud-count-sub');
+    const listEl = document.getElementById('safekid-hud-zones-list');
+    const hudEl = document.getElementById('safekid-live-hud');
+    if (!cardEl || !numEl || !subEl || !hudEl) return;
+
+    // Active real incidents + simulated drill incidents
+    const activeReal = this.incidents.filter(i =>
+      ['ACTIVE', 'ACKNOWLEDGED'].includes(i.state) &&
+      (String(i.classification).toUpperCase() === 'CHILD' || ['CRITICAL', 'HIGH'].includes(String(i.severity).toUpperCase()))
+    );
+    const allDanger = [...activeReal, ...this.simulatedIncidents];
+    const count = allDanger.length;
+
+    numEl.textContent = count;
+
+    if (count > 0) {
+      hudEl.classList.add('danger-active');
+      cardEl.classList.add('is-danger');
+      subEl.textContent = `🚨 ${count} incident(s) in restricted hazard geofence!`;
+
+      if (listEl) {
+        listEl.innerHTML = allDanger.map(inc => `
+          <div class="safekid-hud-zone-item">
+            <span><strong>${inc.primary_zone_name}</strong> (Track #${inc.track_id})</span>
+            <button onclick="window.safekidCR.acknowledgeAndSilence('${inc.incident_id}')">Acknowledge</button>
+          </div>
+        `).join('');
+      }
+    } else {
+      hudEl.classList.remove('danger-active');
+      cardEl.classList.remove('is-danger');
+      subEl.textContent = 'All hazard zones clear 🛡️';
+      if (listEl) listEl.innerHTML = '';
+      if (this.buzzer.isPlaying) {
+        this.buzzer.stopAlarm();
+        this.updateBuzzerButtonState();
+      }
+    }
+  }
+
+  triggerChildInDangerAlert(inc, fromPlayback = false) {
+    this.activeModalIncident = inc;
+
+    // 1. Play audible software buzzer (Item 4)
+    this.buzzer.startAlarm();
+    this.updateBuzzerButtonState();
+
+    // 2. Show Pop-up Notification (Item 1)
+    const modalEl = document.getElementById('safekid-danger-modal');
+    if (modalEl) {
+      document.getElementById('safekid-pop-zone').textContent = inc.primary_zone_name || 'Restricted Hazard Zone';
+      document.getElementById('safekid-pop-class').textContent = `${inc.classification || 'CHILD'} (Track #${inc.track_id || 'N/A'})`;
+      document.getElementById('safekid-pop-sev').textContent = `${inc.severity || 'CRITICAL'} HAZARD`;
+      document.getElementById('safekid-pop-time').textContent = inc.timestamp_str || (fromPlayback ? `Video Playhead ${Math.round((inc.created_at_ms || 0)/1000)}s` : new Date().toLocaleTimeString());
+      modalEl.style.display = 'flex';
+    }
+
+    // 3. Show Live Alert Toast (Item 3)
+    this.spawnLiveAlertToast(inc);
+
+    // 4. Update Dialog Box (Item 2)
+    this.updateLiveSafetyHUD();
+
+    // 5. System Desktop Notification fallback
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification('🚨 SafeKid AI: Child in Danger!', {
+          body: `Child detected in ${inc.primary_zone_name}! Severity: ${inc.severity}`,
+          icon: '/favicon.ico'
+        });
+      } catch (e) {}
+    }
+  }
+
+  spawnLiveAlertToast(inc) {
+    const box = document.getElementById('safekid-live-alerts-box');
+    if (!box) return;
+
+    const toast = document.createElement('div');
+    toast.className = 'safekid-alert-toast';
+    toast.innerHTML = `
+      <div class="safekid-alert-toast-icon">🚨</div>
+      <div class="safekid-alert-toast-body">
+        <div class="safekid-alert-toast-title">[${inc.severity || 'CRITICAL'} HAZARD] Child in Danger</div>
+        <div class="safekid-alert-toast-desc">${inc.primary_zone_name} • Track #${inc.track_id} • ${inc.classification || 'CHILD'}</div>
+      </div>
+      <button class="safekid-alert-toast-close" title="Dismiss">✕</button>
+    `;
+
+    toast.querySelector('.safekid-alert-toast-close').addEventListener('click', () => {
+      toast.remove();
+    });
+
+    box.appendChild(toast);
+
+    // Keep at most 4 toasts visible
+    while (box.children.length > 4) {
+      box.removeChild(box.firstChild);
+    }
+
+    // Auto-dismiss after 12 seconds
+    setTimeout(() => {
+      if (toast.parentElement) toast.remove();
+    }, 12000);
+  }
+
+  dismissDangerPopup() {
+    const modalEl = document.getElementById('safekid-danger-modal');
+    if (modalEl) modalEl.style.display = 'none';
+  }
+
+  acknowledgeAndSilence(incidentId) {
+    // Silence software buzzer
+    this.buzzer.stopAlarm();
+    this.updateBuzzerButtonState();
+
+    // Close modal
+    this.dismissDangerPopup();
+
+    // Clear simulated incidents
+    this.simulatedIncidents = [];
+
+    // If an incident ID is specified or active modal incident exists
+    const targetId = incidentId || (this.activeModalIncident ? this.activeModalIncident.incident_id : null);
+    if (targetId && !targetId.startsWith('SIM-')) {
+      this.acknowledgeIncident(targetId);
+    }
+
+    this.activeModalIncident = null;
+    this.updateLiveSafetyHUD();
+  }
+
+  toggleBuzzer() {
+    const isEnabled = this.buzzer.toggleEnabled();
+    this.updateBuzzerButtonState();
+  }
+
+  updateBuzzerButtonState() {
+    const btn = document.getElementById('safekid-hud-btn-buzzer');
+    if (!btn) return;
+
+    if (this.buzzer.isPlaying) {
+      btn.textContent = '🔊 ALARMING! [Mute]';
+      btn.classList.add('is-alarming');
+    } else if (this.buzzer.isEnabled) {
+      btn.textContent = '🔊 Buzzer: ON';
+      btn.classList.remove('is-alarming');
+    } else {
+      btn.textContent = '🔇 Buzzer: MUTED';
+      btn.classList.remove('is-alarming');
+    }
+  }
+
+  simulateChildInDangerTest() {
+    const simInc = {
+      incident_id: 'SIM-' + Date.now().toString().slice(-4),
+      primary_zone_name: 'Swimming Pool Basin & Deck',
+      zone_type: 'SWIMMING_POOL_BOUNDARY',
+      classification: 'CHILD',
+      track_id: 8,
+      severity: 'CRITICAL',
+      timestamp_str: new Date().toLocaleTimeString(),
+      created_at_ms: 1500,
+      summary_message: 'LIVE DRILL: Child (Track #8) detected crossing Swimming Pool perimeter geofence',
+    };
+    this.simulatedIncidents = [simInc];
+    this.triggerChildInDangerAlert(simInc, false);
+    this.updateLiveSafetyHUD();
+  }
+
   startPolling() {
     if (this.pollingTimer) clearInterval(this.pollingTimer);
     this.pollingTimer = setInterval(async () => {
-      // Check if any job is currently processing or queued
-      const hasActive = this.jobs.some(j => ['PROCESSING', 'QUEUED'].includes(j.status));
-      if (hasActive) {
-        await this.loadJobs();
-        await this.loadIncidents();
-      }
+      await this.loadJobs();
+      await this.loadIncidents();
     }, this.pollIntervalMs);
   }
 
